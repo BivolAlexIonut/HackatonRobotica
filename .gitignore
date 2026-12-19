@@ -1,0 +1,14 @@
+# build generat de IDE
+Debug/
+Release/
+*.o
+*.d
+*.su
+*.axf
+*.map
+*.bin
+*.hex
+
+# setări locale Eclipse
+.settings/language.settings.xml
+*.launch
