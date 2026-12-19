@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Ghid live de calibrare: citește portul serial al MCU-LINK și arată, în timp real,
 ce ai de făcut (pune pe negru, mută pe alb, start) și ce măsoară fiecare senzor.
+După fiecare cursă (și la conectare) cere placii înregistrarea cursei (cutia neagră,
+BLACKBOX 1) și o salvează în bb_<ora>.txt, lângă fișierul de log.
 
 Firmware-ul trebuie să aibă SERIAL_LIVE 1 (Config.h).
 
@@ -8,6 +10,7 @@ Folosire:  python3 tools/calibrare_live.py [fisier_log]
 Ieșire:    Ctrl+C
 """
 import glob
+import os
 import sys
 import time
 from collections import deque
@@ -50,9 +53,33 @@ class State:
         self.in_report = False
         self.messages = deque(maxlen=4)
         self.phase_stats = {}           # faza -> [număr citiri, număr de 1 pe fiecare pin]
+        self.want_dump = False          # cere placii înregistrarea cursei
+        self.dumped_on_connect = False
+        self.bb = None                  # înregistrarea în curs de primire
+        self.bb_info = None
 
     def feed(self, text):
         now = time.time()
+        if text.startswith("BB START"):
+            self.bb = [text]
+            return
+        if self.bb is not None:
+            if text == "BB END":
+                n = len(self.bb) - 1
+                folder = os.path.dirname(LOG_PATH) if LOG_PATH else "."
+                path = os.path.join(folder, time.strftime("bb_%H%M%S.txt"))
+                with open(path, "w") as f:
+                    f.write("\n".join(self.bb) + "\n")
+                self.bb_info = "Inregistrarea cursei: %d citiri salvate in %s" % (n, path)
+                self.bb = None
+            elif text.startswith("B "):
+                self.bb.append(text)
+            return
+        if text.startswith("Stop"):
+            self.want_dump = True
+        if text.startswith("LIVE ") and not self.dumped_on_connect:
+            self.dumped_on_connect = True
+            self.want_dump = True
         if text.startswith("LIVE "):
             parts = text.split()
             fields = dict(p.split("=", 1) for p in parts if "=" in p)
@@ -148,6 +175,10 @@ def draw(st):
                 out.append("\x1b[32m" + line + "\x1b[0m\n")
             else:
                 out.append(line + "\n")
+    if st.bb is not None:
+        out.append("\n\x1b[1;36mDescarc inregistrarea cursei... %d citiri\x1b[0m\n" % (len(st.bb) - 1))
+    elif st.bb_info:
+        out.append("\n\x1b[36m%s\x1b[0m\n" % st.bb_info)
     if st.messages:
         out.append("\nMesaje de la placa:\n")
         for m in st.messages:
@@ -179,6 +210,7 @@ def main():
         try:
             with serial.Serial(port, BAUD, timeout=0.1) as s:
                 st.port = port
+                st.dumped_on_connect = False
                 log("# conectat la " + port)
                 buf = b""
                 while True:
@@ -191,6 +223,9 @@ def main():
                             if text:
                                 log(text)
                                 st.feed(text)
+                    if st.want_dump and st.bb is None:
+                        st.want_dump = False
+                        s.write(b"d")
                     if time.time() - last_draw > 0.1:
                         draw(st)
                         last_draw = time.time()

@@ -38,6 +38,9 @@
 #define SERIAL_BAUD             115200U
 #define SERIAL_LIVE             1       /* 1 = cât așteaptă / calibrează trimite senzorii live (nu și în cursă) */
 #define LIVE_PERIOD_MS          100U    /* cât de des (ms) */
+#define BLACKBOX                1       /* 1 = înregistrează cursa (ultimele BB_SAMPLES citiri); 'd' pe serial = descarcă */
+#define BB_PERIOD_MS            10U     /* o citire la 10 ms */
+#define BB_SAMPLES              1500U   /* 1500 x 10 ms = ultimele 15 s din cursă */
 
 /* ---------- Debug ----------
  * 1 = în cursă afișează pe portul serial senzorii/eroarea/vitezele.
@@ -111,20 +114,20 @@
 #define CROSS_MIN_SENSORS       5U      /* >= atâția senzori activi = intersecție -> mergi drept */
 
 /* ---------- Viteze (interval -100 .. 100) ---------- */
-#define BASE_SPEED              45      /* viteza normală */
-#define BOOST_SPEED             60      /* viteza pe linie dreaptă lungă (pune = BASE_SPEED ca să dezactivezi) */
+#define BASE_SPEED              40      /* viteza normală (era 45) */
+#define BOOST_SPEED             50      /* viteza pe linie dreaptă lungă (pune = BASE_SPEED ca să dezactivezi) */
 #define BOOST_ERR               60      /* |eroare| sub asta = "drept" */
 #define BOOST_AFTER_MS          300U    /* după cât timp de mers drept intră boost-ul */
 #define ACCEL_PER_S             150     /* cât de repede crește viteza de bază (unități/secundă) */
 #define MAX_SPEED               100     /* limită superioară pe roată */
-#define MAX_REVERSE             50      /* cât de tare are voie o roată să meargă înapoi în viraje */
-#define CURVE_SLOWDOWN          20      /* cât scade viteza de bază la eroare maximă */
+#define MAX_REVERSE             60      /* cât de tare are voie o roată să meargă înapoi în viraje */
+#define CURVE_SLOWDOWN          30      /* cât scade viteza de bază la eroare maximă (era 20) */
 #define MOTOR_DEADBAND          15      /* sub această valoare motoarele nu pornesc (compensare) */
 
 /* ---------- Regulator PD ----------
  * eroare: -350 (linia complet în stânga) .. +350 (complet în dreapta)
  * corecție = (KP * eroare + KD * (eroare - eroarea de acum D_WINDOW_MS)) / 100 */
-#define KP                      20
+#define KP                      25      /* era 20 */
 #define KD                      90
 
 /* ---------- Pierdere linie ---------- */

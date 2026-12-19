@@ -1463,6 +1463,104 @@ static bool calibrate(void)
 
 #endif /* CALIB_MODE */
 
+/* ---------- Cutia neagră: ultimele BB_SAMPLES citiri din cursă, descărcate pe serial ---------- */
+
+#if BLACKBOX
+typedef struct
+{
+    uint16_t t10;     /* timp de la start, în unități de 10 ms */
+    uint8_t  line;    /* senzori, bit0 = stânga (după calibrare) */
+    uint8_t  flags;   /* bit0 = linie pierdută, bit1 = linia sub senzorii morți (estimată) */
+    int16_t  err;     /* ultima eroare (-350..350) */
+    int8_t   left;    /* comanda roții stângi */
+    int8_t   right;   /* comanda roții drepte */
+} bb_sample_t;
+
+static bb_sample_t s_bb[BB_SAMPLES];
+static uint32_t    s_bbHead    = 0U;
+static uint32_t    s_bbCount   = 0U;
+static uint32_t    s_bbStartMs = 0U;
+
+static void bb_reset(uint32_t now)
+{
+    s_bbHead    = 0U;
+    s_bbCount   = 0U;
+    s_bbStartMs = now;
+}
+
+static void bb_add(uint32_t now, uint8_t line, const lf_state_t *st, lf_out_t out)
+{
+    bb_sample_t *e = &s_bb[s_bbHead];
+
+    e->t10   = (uint16_t)((now - s_bbStartMs) / 10U);
+    e->line  = line;
+    e->flags = (uint8_t)(((st->lost != 0U) ? 1U : 0U) | (((st->dark != 0U) && (st->lost == 0U)) ? 2U : 0U));
+    e->err   = st->lastErr;
+    e->left  = (int8_t)out.left;
+    e->right = (int8_t)out.right;
+
+    s_bbHead = (s_bbHead + 1U) % BB_SAMPLES;
+    if (s_bbCount < BB_SAMPLES)
+    {
+        s_bbCount++;
+    }
+}
+
+#if START_WITH_BUTTON   /* descărcarea se cere cât robotul așteaptă startul */
+/* Format: "B <ms> <linie stânga->dreapta> <err> <L> <R> <stare>", stare: V vede, G gol (estimat), P pierdută */
+static void bb_dump(void)
+{
+    lf_text_t *o = &s_txt;
+
+    lf_text_clear(o);
+    lf_text_str(o, "BB START n=");
+    lf_text_int(o, (int32_t)s_bbCount, 0U);
+    lf_text_str(o, " perioada_ms=");
+    lf_text_int(o, (int32_t)BB_PERIOD_MS, 0U);
+    lf_text_str(o, " KP=");
+    lf_text_int(o, KP, 0U);
+    lf_text_str(o, " KD=");
+    lf_text_int(o, KD, 0U);
+    lf_text_str(o, " BASE=");
+    lf_text_int(o, BASE_SPEED, 0U);
+    lf_text_str(o, " BOOST=");
+    lf_text_int(o, BOOST_SPEED, 0U);
+    lf_text_str(o, "\r\n");
+    lf_text_send(o);
+    lf_text_clear(o);
+
+    for (uint32_t k = 0U; k < s_bbCount; k++)
+    {
+        const bb_sample_t *e = &s_bb[(s_bbHead + BB_SAMPLES - s_bbCount + k) % BB_SAMPLES];
+
+        if (o->len > (sizeof(o->buf) - 64U))
+        {
+            lf_text_send(o);
+            lf_text_clear(o);
+        }
+        lf_text_str(o, "B ");
+        lf_text_int(o, (int32_t)e->t10 * 10, 0U);
+        lf_text_char(o, ' ');
+        for (uint32_t i = 0U; i < 8U; i++)
+        {
+            lf_text_char(o, ((((uint32_t)e->line >> i) & 1U) != 0U) ? '#' : '.');
+        }
+        lf_text_char(o, ' ');
+        lf_text_int(o, e->err, 0U);
+        lf_text_char(o, ' ');
+        lf_text_int(o, e->left, 0U);
+        lf_text_char(o, ' ');
+        lf_text_int(o, e->right, 0U);
+        lf_text_char(o, ' ');
+        lf_text_char(o, ((e->flags & 1U) != 0U) ? 'P' : (((e->flags & 2U) != 0U) ? 'G' : 'V'));
+        lf_text_str(o, "\r\n");
+    }
+    lf_text_str(o, "BB END\r\n");
+    lf_text_send(o);
+}
+#endif /* START_WITH_BUTTON */
+#endif
+
 /* ---------- Așteptare start ---------- */
 
 static void wait_for_start(void)
@@ -1504,6 +1602,12 @@ static void wait_for_start(void)
         }
         led_set(on);
         live_print(s_calibrated ? "GATA_DE_START" : "ASTEPT");
+#if BLACKBOX
+        if (lf_uart_getc() == 'd')   /* cerere de pe laptop: descarcă ultima cursă */
+        {
+            bb_dump();
+        }
+#endif
     }
 #else
     wait_ms(START_DELAY_MS);
@@ -1566,6 +1670,10 @@ static void race_run(void)
 #if DEBUG_LF
         uint32_t lastPrint = nextTick;
 #endif
+#if BLACKBOX
+        uint32_t bbLast = nextTick;
+        bb_reset(nextTick);
+#endif
 
         while (1)
         {
@@ -1591,6 +1699,14 @@ static void race_run(void)
 
             led_set(state.lost != 0U);   /* LED aprins = linia pierdută */
 
+#if BLACKBOX
+            if ((now - bbLast) >= BB_PERIOD_MS)
+            {
+                bbLast = now;
+                bb_add(now, line, &state, out);
+            }
+#endif
+
 #if DEBUG_LF
             if ((now - lastPrint) >= DEBUG_PERIOD_MS)
             {
@@ -1605,7 +1721,7 @@ static void race_run(void)
         motors_invalidate();
         button_wait_release();
         wait_ms(300U);
-        serial_print("Stop\r\n");
+        serial_print(BLACKBOX ? "Stop (trimite 'd' pentru inregistrarea cursei)\r\n" : "Stop\r\n");
 #endif
     }
 }
