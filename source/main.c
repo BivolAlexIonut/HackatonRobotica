@@ -1032,8 +1032,16 @@ static void autotest_run(void)
    ========================================================== */
 
 /* Până la prima calibrare: polaritate activ LOW pe toți senzorii, virare ca în Config.h. */
+#if CALIB_SAVED
+/* Calibrare salvată în Config.h: robotul e gata de start imediat după pornire. */
+static lf_cal_result_t s_cal        = {(uint8_t)(CALIB_SAVED_INVERT),
+                                       (uint8_t)((CALIB_SAVED_VALID) & ~(uint32_t)(DEAD_SENSORS)),
+                                       1, 0U, 0U, 0U, 1U};
+static bool            s_calibrated = true;
+#else
 static lf_cal_result_t s_cal        = {0xFFU, 0xFFU, 1, 0U, 0U, 1U, 0U};
 static bool            s_calibrated = false;
+#endif
 static lf_text_t       s_txt;   /* static: nu ocupă stiva */
 
 /* Așteaptă următorul ciclu de control (CPU în sleep între cicluri). Returnează timpul curent. */
@@ -1344,6 +1352,14 @@ static bool calibrate(void)
 
 #else /* CALIB_MODE == 0: manual, pe NEGRU apoi pe ALB */
 
+static void cal_text_hex8(lf_text_t *o, uint8_t v)
+{
+    static const char kHex[] = "0123456789ABCDEF";
+    lf_text_str(o, "0x");
+    lf_text_char(o, kHex[(v >> 4) & 0x0FU]);
+    lf_text_char(o, kHex[v & 0x0FU]);
+}
+
 static void cal_report_manual(const lf_cal_acc_t *black, const lf_cal_acc_t *white)
 {
     lf_text_t *o = &s_txt;
@@ -1387,6 +1403,12 @@ static void cal_report_manual(const lf_cal_acc_t *black, const lf_cal_acc_t *whi
         lf_text_str(o, "  senzori folositi: ");
         lf_text_int(o, (int32_t)lf_popcount8(s_cal.valid), 0U);
         lf_text_str(o, "/8\r\nPune robotul pe traseu. SW2 scurt = start, SW2 lung = calibreaza din nou\r\n");
+        /* rândurile de copiat în Config.h, ca să nu mai calibrezi la fiecare pornire */
+        lf_text_str(o, "Pentru Config.h (CALIB_SAVED 1):\r\n#define CALIB_SAVED_INVERT      ");
+        cal_text_hex8(o, s_cal.invert);
+        lf_text_str(o, "U\r\n#define CALIB_SAVED_VALID       ");
+        cal_text_hex8(o, s_cal.valid);
+        lf_text_str(o, "U\r\n");
     }
     lf_text_send(o);
 }
@@ -1674,6 +1696,15 @@ static void race_run(void)
         uint32_t bbLast = nextTick;
         bb_reset(nextTick);
 #endif
+#if FINISH_STOP
+        /* finish = toți senzorii buni (cel mult FINISH_MIN_SENSORS) pe negru, FINISH_HOLD_MS fără întrerupere */
+        const uint32_t finValid  = lf_popcount8(s_cal.valid);
+        const uint32_t finMin    = (FINISH_MIN_SENSORS < finValid) ? FINISH_MIN_SENSORS : finValid;
+        const uint32_t raceStart = nextTick;
+        uint32_t       finSince  = 0U;
+        bool           finOn     = false;
+        bool           finished  = false;
+#endif
 
         while (1)
         {
@@ -1687,6 +1718,27 @@ static void race_run(void)
 #endif
 
             uint8_t  line = lf_filter(&filt, lf_cal_line(&s_cal, read_sensors()));
+
+#if FINISH_STOP
+            if ((finMin > 0U) && ((now - raceStart) >= FINISH_ARM_MS) && (lf_popcount8(line) >= finMin))
+            {
+                if (!finOn)
+                {
+                    finOn    = true;
+                    finSince = now;
+                }
+                else if ((now - finSince) >= FINISH_HOLD_MS)
+                {
+                    finished = true;   /* linie groasă transversală = finish: oprește */
+                    break;
+                }
+            }
+            else
+            {
+                finOn = false;
+            }
+#endif
+
             lf_out_t out  = lf_step(&state, line, now);
 
             if ((s_cal.steer * STEER_SIGN) < 0)   /* virare inversată: din Config.h și/sau detectată la calibrare */
@@ -1721,7 +1773,23 @@ static void race_run(void)
         motors_invalidate();
         button_wait_release();
         wait_ms(300U);
+#if FINISH_STOP
+        if (finished)
+        {
+            serial_print("FINISH\r\n");
+        }
+#endif
         serial_print(BLACKBOX ? "Stop (trimite 'd' pentru inregistrarea cursei)\r\n" : "Stop\r\n");
+#elif FINISH_STOP
+        if (finished)   /* fără buton: după finish rămâne oprit până la resetare */
+        {
+            HbridgeBrake(&g_hbridge);
+            serial_print("FINISH\r\n");
+            while (1)
+            {
+                __WFI();
+            }
+        }
 #endif
     }
 }

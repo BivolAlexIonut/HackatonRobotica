@@ -71,6 +71,19 @@
 #define CALIB_STABLE_PCT        90U     /* senzorul trebuie să stea pe același nivel în atâtea % din citiri */
 #define CALIB_MOVE_MS           3000U   /* doar fără buton: timp pentru mutarea de pe negru pe alb */
 
+/* ---------- Calibrare salvată (o singură calibrare, apoi doar start) ----------
+ * CALIB_SAVED 0: robotul se calibrează pe foaie după fiecare pornire (ca până acum).
+ * CALIB_SAVED 1: la pornire folosește valorile de mai jos și e direct "gata de start"
+ *   (SW2 scurt = start). SW2 lung recalibrează tot oricând, doar până la oprire.
+ * Cum le obții: calibrezi o dată cu CALIB_SAVED 0, cu cablul conectat
+ *   (screen /dev/tty.usbmodem* 115200). La sfârșitul raportului apar două rânduri
+ *   "#define CALIB_SAVED_INVERT ..." și "#define CALIB_SAVED_VALID ...": copiază-le aici,
+ *   pune CALIB_SAVED 1, Build și încarcă programul. Recalibrează dacă se schimbă
+ *   pista, lumina, înălțimea senzorilor sau potențiometrele RV1/RV2. */
+#define CALIB_SAVED             0
+#define CALIB_SAVED_INVERT      0x00U   /* biți pe 1 = senzorul dă 0 pe linie (bit0 = S10) */
+#define CALIB_SAVED_VALID       0xFFU   /* biți pe 1 = senzor folosit (bit0 = S10) */
+
 /* ---------- Calibrare automată (CALIB_MODE 1) ----------
  * Robotul se pune cu senzorii PE LINIE, pe un tronson drept. Se rotește pe loc
  * într-o parte până linia ajunge sub senzorul de margine, apoi în cealaltă, apoi revine pe centru.
@@ -103,15 +116,30 @@
 #define SENSORS_REVERSED        0
 #define SENSOR_PULLUP           1
 /* Senzori defecți (bit0 = S10 … bit7 = S17): excluși mereu, oricare ar fi calibrarea.
- * 0x18 = S13 + S14 (cei din mijloc). Pune 0x00 dacă toți merg.
- * Senzorii morți nu rup linia în două (un grup peste ei rămâne o singură linie).
- * Când linia ajunge sub ei, nu se vede: dacă ultima poziție era aproape de ei
- * (pentru S13+S14: |eroare| <= DEAD_GAP_ERR), robotul o consideră sub golul lor
- * (aici: pe centru) și continuă, cel mult DEAD_GAP_MS; apoi e "linie pierdută". */
-#define DEAD_SENSORS            0x18U
+ * Placa de senzori a fost schimbată: toți cei 8 senzori merg -> 0x00 (niciun senzor exclus).
+ * Dacă un senzor se strică din nou, pune bitul lui aici (ex. 0x18 = S13 + S14).
+ * Golul senzorilor excluși (DEAD_GAP_*) se folosește doar dacă există senzori excluși
+ * (aici sau la calibrare); cu toți senzorii buni nu are niciun efect. */
+#define DEAD_SENSORS            0x00U
 #define DEAD_GAP_ERR            150
 #define DEAD_GAP_MS             1500U
 #define CROSS_MIN_SENSORS       5U      /* >= atâția senzori activi = intersecție -> mergi drept */
+
+/* ---------- Linia de finish ----------
+ * FINISH_STOP 1: robotul se oprește singur când trece peste o linie neagră groasă,
+ * transversală (toți senzorii buni pe negru), adică linia de finish.
+ * Ca să nu confunde finish-ul cu o intersecție sau cu o linie transversală subțire,
+ * senzorii trebuie să stea toți pe negru cel puțin FINISH_HOLD_MS fără întrerupere.
+ *   - se oprește la intersecții / linii subțiri -> crește FINISH_HOLD_MS;
+ *   - trece peste finish fără să se oprească  -> scade FINISH_HOLD_MS.
+ * În înregistrarea cursei (cutia neagră, o citire la 10 ms) numără câte rânduri
+ * "########" (sau toți senzorii buni) are finish-ul: FINISH_HOLD_MS ≈ jumătate x 10 ms.
+ * FINISH_ARM_MS: în primele atâtea ms după plecare finish-ul e ignorat
+ * (dacă robotul pleacă de pe linia de start / finish). */
+#define FINISH_STOP             1
+#define FINISH_MIN_SENSORS      8U      /* câți senzori pe negru = finish (limitat la câți senzori buni ai) */
+#define FINISH_HOLD_MS          60U
+#define FINISH_ARM_MS           1500U
 
 /* ---------- Viteze (interval -100 .. 100) ---------- */
 #define BASE_SPEED              40      /* viteza normală (era 45) */
