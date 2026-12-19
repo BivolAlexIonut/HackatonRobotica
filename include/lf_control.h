@@ -31,6 +31,12 @@ typedef struct
     uint8_t  mask;               /* senzori funcționali, bit0 = stânga (0 = senzor mort, ignorat) */
     uint32_t crossMin;           /* câți senzori activi înseamnă intersecție */
     int32_t  boostErr;           /* |eroare| sub asta = "drept" (mai mare dacă mijlocul e mort) */
+    int32_t  errFQ8;             /* eroarea filtrată (x256) */
+    int32_t  iAcc;               /* integrala erorii filtrate (eroare x ms) */
+    int32_t  corrPrev;           /* corecția din ciclul anterior (pentru limitarea vitezei de viraj) */
+    int32_t  setpoint;           /* unde ține linia (0 = centru; deplasat dacă un senzor din mijloc e mort) */
+    int32_t  fixedBase;          /* > 0: viteză de bază fixă (maze), fără boost */
+    uint32_t gapMaxMs;           /* cât timp poate fi linia "sub senzorii morți" până e pierdută */
     uint8_t  dark;               /* 1 = niciun senzor bun nu vede linia acum */
     uint32_t darkSinceMs;        /* de când nu se vede */
 } lf_state_t;
@@ -66,6 +72,12 @@ static inline void lf_init(lf_state_t *s)
     s->mask        = 0xFFU;
     s->crossMin    = CROSS_MIN_SENSORS;
     s->boostErr    = BOOST_ERR;
+    s->errFQ8      = 0;
+    s->iAcc        = 0;
+    s->corrPrev    = 0;
+    s->setpoint    = 0;
+    s->fixedBase   = 0;
+    s->gapMaxMs    = DEAD_GAP_MS;
     s->dark        = 0U;
     s->darkSinceMs = 0U;
 }
@@ -85,8 +97,23 @@ static inline void lf_set_mask(lf_state_t *s, uint8_t mask)
     /* mijlocul mort (S13 sau S14): pe drept linia sare între gol (0) și vecini (~±116),
      * deci "drept" trebuie să accepte și erorile astea, altfel boost-ul nu intră niciodată */
     s->boostErr = BOOST_ERR;
-    if (((s->mask & 0x18U) != 0x18U) && (DEAD_GAP_ERR > BOOST_ERR))
+    s->setpoint = 0;
+
+    /* un singur senzor din mijloc mort (S13 sau S14): linia ținută sub perechea bună de
+     * lângă centru (de ex. S14+S15), ca să fie văzută mereu, nu pe marginea golului */
+    uint32_t c3 = ((uint32_t)s->mask >> 3) & 1U;   /* poziția -50 */
+    uint32_t c4 = ((uint32_t)s->mask >> 4) & 1U;   /* poziția +50 */
+    if ((c3 == 0U) && (c4 != 0U) && ((((uint32_t)s->mask >> 5) & 1U) != 0U))
     {
+        s->setpoint = CENTER_SHIFT;
+    }
+    else if ((c4 == 0U) && (c3 != 0U) && ((((uint32_t)s->mask >> 2) & 1U) != 0U))
+    {
+        s->setpoint = -CENTER_SHIFT;
+    }
+    else if (((s->mask & 0x18U) != 0x18U) && (DEAD_GAP_ERR > BOOST_ERR))
+    {
+        /* ambii senzori din mijloc morți: linia sare între gol și vecini, "drept" mai tolerant */
         s->boostErr = DEAD_GAP_ERR;
     }
 }
@@ -269,6 +296,10 @@ static inline int32_t lf_base_speed(lf_state_t *s, int32_t err)
     }
 
     int32_t targetQ8 = ((s->straightMs >= BOOST_AFTER_MS) ? BOOST_SPEED : BASE_SPEED) * 256;
+    if (s->fixedBase > 0)
+    {
+        targetQ8 = s->fixedBase * 256;   /* maze: viteză constantă */
+    }
     const int32_t stepQ8 = (ACCEL_PER_S * 256 * (int32_t)CONTROL_PERIOD_MS) / 1000;
 
     if (s->baseQ8 < targetQ8)
@@ -300,18 +331,53 @@ static inline lf_out_t lf_follow(lf_state_t *s, int32_t pos, uint32_t cnt)
     }
     else
     {
-        err = pos;                  /* -350 .. +350, pozitiv = linia e în dreapta */
-        s->lastErr = (int16_t)err;
+        s->lastErr = (int16_t)pos;  /* poziția liniei: pentru căutare și golul senzorilor morți */
+        err = pos - s->setpoint;    /* -350 .. +350, pozitiv = linia e în dreapta */
     }
 
-    /* ---------- Regulator PD (derivată pe fereastra D_WINDOW_MS) ---------- */
+    /* ---------- Regulator PID neted ----------
+     * Senzorii sunt digitali: eroarea sare în trepte de 50-100. Fără filtrare, P și mai
+     * ales D transformă fiecare treaptă într-o smucitură stânga-dreapta. */
+
+    /* 1. filtru pe eroare (trece-jos, constanta ERR_FILTER_MS): treptele devin o curbă lină */
+#if ERR_FILTER_MS > 0
+    s->errFQ8 += ((err * 256 - s->errFQ8) * (int32_t)CONTROL_PERIOD_MS) / (int32_t)(ERR_FILTER_MS + CONTROL_PERIOD_MS);
+#else
+    s->errFQ8 = err * 256;
+#endif
+    int32_t ef = s->errFQ8 / 256;
+
+    /* 2. D pe eroarea filtrată, pe fereastra D_WINDOW_MS */
     uint32_t oldIdx = (s->histIdx - LF_D_SAMPLES) & (LF_HIST_SIZE - 1U);
-    int32_t  dErr   = err - s->hist[oldIdx];
-    s->hist[s->histIdx & (LF_HIST_SIZE - 1U)] = (int16_t)err;
+    int32_t  dErr   = ef - s->hist[oldIdx];
+    s->hist[s->histIdx & (LF_HIST_SIZE - 1U)] = (int16_t)ef;
     s->histIdx++;
 
-    int32_t corr = (KP * err + KD * dErr) / 100;
-    int32_t base = lf_base_speed(s, err);
+    /* 3. I mic, limitat la I_LIMIT; se descarcă repede când eroarea schimbă semnul
+     *    (altfel, la ieșirea din curbă, ar împinge robotul peste linie) */
+    int32_t corrI = 0;
+#if KI > 0
+    s->iAcc += ef * (int32_t)CONTROL_PERIOD_MS;
+    if (((ef > 0) && (s->iAcc < 0)) || ((ef < 0) && (s->iAcc > 0)))
+    {
+        s->iAcc -= s->iAcc / 16;
+    }
+    const int32_t iMax = (I_LIMIT * 100000) / KI;
+    s->iAcc = lf_clamp(s->iAcc, -iMax, iMax);
+    corrI   = (KI * s->iAcc) / 100000;
+#endif
+
+    int32_t corr = (KP * ef + KD * dErr) / 100 + corrI;
+
+    /* 4. viteza de viraj limitată: corecția se schimbă cu cel mult CORR_SLEW_PER_S pe secundă */
+#if CORR_SLEW_PER_S > 0
+    const int32_t maxStep = ((CORR_SLEW_PER_S * (int32_t)CONTROL_PERIOD_MS) / 1000 > 0)
+                                ? (CORR_SLEW_PER_S * (int32_t)CONTROL_PERIOD_MS) / 1000 : 1;
+    corr = lf_clamp(corr, s->corrPrev - maxStep, s->corrPrev + maxStep);
+#endif
+    s->corrPrev = corr;
+
+    int32_t base = lf_base_speed(s, ef);
 
     /* linia în dreapta (err > 0) -> roata stângă mai repede -> virează dreapta */
     return lf_limit(base + corr, base - corr);
@@ -335,7 +401,7 @@ static inline lf_out_t lf_step(lf_state_t *s, uint8_t sensors, uint32_t nowMs)
 
         /* linia e probabil sub senzorii morți: urmărește poziția estimată */
         int32_t gapPos;
-        if (((nowMs - s->darkSinceMs) < DEAD_GAP_MS) && (lf_gap_position(s->mask, s->lastErr, &gapPos) != 0U))
+        if (((nowMs - s->darkSinceMs) < s->gapMaxMs) && (lf_gap_position(s->mask, s->lastErr, &gapPos) != 0U))
         {
             return lf_follow(s, gapPos, 1U);
         }
@@ -344,6 +410,8 @@ static inline lf_out_t lf_step(lf_state_t *s, uint8_t sensors, uint32_t nowMs)
         {
             s->lost        = 1U;
             s->lostSinceMs = s->darkSinceMs;
+            s->iAcc        = 0;   /* integrala nu mai are sens fără linie */
+            s->corrPrev    = 0;
         }
 
         uint32_t lostMs = nowMs - s->lostSinceMs;

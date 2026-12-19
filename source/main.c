@@ -15,6 +15,9 @@
 #endif
 #if (TEST_MODE == 0) || (TEST_MODE == 5)
 #include "lf_calib.h"
+#if (TEST_MODE == 0) && MAZE_MODE
+#include "lf_maze.h"
+#endif
 #endif
 #include <stdint.h>
 #include <stdbool.h>
@@ -1043,6 +1046,9 @@ static lf_cal_result_t s_cal        = {0xFFU, 0xFFU, 1, 0U, 0U, 1U, 0U};
 static bool            s_calibrated = false;
 #endif
 static lf_text_t       s_txt;   /* static: nu ocupă stiva */
+#if MAZE_MODE
+static bool            s_mazeSolved = false;   /* există drumul optim din tura de explorare */
+#endif
 
 /* Așteaptă următorul ciclu de control (CPU în sleep între cicluri). Returnează timpul curent. */
 static uint32_t tick_wait(uint32_t *nextTick)
@@ -1335,18 +1341,27 @@ static bool calibrate(void)
     }
 
     motors_set(0, 0);
-    lf_cal_result_t r = lf_cal_result(&cal);
-    if (r.onLine != 0U)   /* fără linie sub senzori calibrarea nu e valabilă: rămâne cea veche */
+    lf_cal_result_t r       = lf_cal_result(&cal);
+    lf_cal_result_t prev    = s_cal;
+    bool            prevCal = s_calibrated;
+    /* valabilă doar dacă a văzut linia ȘI rotirea a ajuns pe margine (sensul virajului e sigur) */
+    bool            good    = (r.onLine != 0U) && (r.steerOk != 0U);
+
+    s_cal = r;            /* raportul și LED-ul arată rezultatul acestei încercări */
+    cal_report(&cal);
+    cal_show_led();
+
+    if (good)
     {
-        s_cal        = r;
         s_calibrated = true;
     }
     else
     {
-        s_cal.onLine = 0U;
+        s_cal        = prev;      /* rămâne calibrarea de dinainte (sau niciuna) */
+        s_cal.onLine = r.onLine;
+        s_calibrated = prevCal;
+        serial_print("Calibrarea NU a reusit: pune robotul cu senzorii pe o linie dreapta si apasa SW2 din nou.\r\n");
     }
-    cal_report(&cal);
-    cal_show_led();
     return true;
 }
 
@@ -1492,7 +1507,8 @@ typedef struct
 {
     uint16_t t10;     /* timp de la start, în unități de 10 ms */
     uint8_t  line;    /* senzori, bit0 = stânga (după calibrare) */
-    uint8_t  flags;   /* bit0 = linie pierdută, bit1 = linia sub senzorii morți (estimată) */
+    uint8_t  flags;   /* bit0 = linie pierdută, bit1 = linia sub senzorii morți (estimată),
+                         bit4..6 = faza maze + 1 (0 = cursă) */
     int16_t  err;     /* ultima eroare (-350..350) */
     int8_t   left;    /* comanda roții stângi */
     int8_t   right;   /* comanda roții drepte */
@@ -1510,13 +1526,14 @@ static void bb_reset(uint32_t now)
     s_bbStartMs = now;
 }
 
-static void bb_add(uint32_t now, uint8_t line, const lf_state_t *st, lf_out_t out)
+static void bb_add(uint32_t now, uint8_t line, const lf_state_t *st, lf_out_t out, uint32_t mazePhase)
 {
     bb_sample_t *e = &s_bb[s_bbHead];
 
     e->t10   = (uint16_t)((now - s_bbStartMs) / 10U);
     e->line  = line;
-    e->flags = (uint8_t)(((st->lost != 0U) ? 1U : 0U) | (((st->dark != 0U) && (st->lost == 0U)) ? 2U : 0U));
+    e->flags = (uint8_t)(((st->lost != 0U) ? 1U : 0U) | (((st->dark != 0U) && (st->lost == 0U)) ? 2U : 0U)
+                       | ((mazePhase & 7U) << 4));
     e->err   = st->lastErr;
     e->left  = (int8_t)out.left;
     e->right = (int8_t)out.right;
@@ -1575,6 +1592,16 @@ static void bb_dump(void)
         lf_text_int(o, e->right, 0U);
         lf_text_char(o, ' ');
         lf_text_char(o, ((e->flags & 1U) != 0U) ? 'P' : (((e->flags & 2U) != 0U) ? 'G' : 'V'));
+        {
+            /* faza maze: U urmărește, X peste intersecție, O oprit, R rotire, F final, E eroare */
+            static const char kPh[8] = {' ', 'U', 'X', 'O', 'R', 'F', 'E', '?'};
+            uint32_t ph = ((uint32_t)e->flags >> 4) & 7U;
+            if (ph != 0U)
+            {
+                lf_text_char(o, ' ');
+                lf_text_char(o, kPh[ph]);
+            }
+        }
         lf_text_str(o, "\r\n");
     }
     lf_text_str(o, "BB END\r\n");
@@ -1599,7 +1626,19 @@ static void wait_for_start(void)
 
         if ((e == BTN_LONG) || ((e == BTN_SHORT) && !s_calibrated))
         {
-            (void)calibrate();
+            bool calOk = calibrate();
+#if MAZE_MODE
+            s_mazeSolved = false;   /* calibrare nouă = explorare nouă */
+#endif
+#if CALIB_AUTO_START && (CALIB_MODE == 1)
+            /* calibrarea automată a reușit (a văzut linia și sensul virajului): pornește direct */
+            if (calOk && s_calibrated && (s_cal.onLine != 0U) && (s_cal.steerOk != 0U))
+            {
+                break;
+            }
+#else
+            (void)calOk;
+#endif
             t0 = millis();
             continue;
         }
@@ -1670,18 +1709,166 @@ static void debug_print(uint8_t line, const lf_state_t *s, lf_out_t out)
 }
 #endif
 
+/* ---------- Maze ---------- */
+
+#if MAZE_MODE
+static lf_maze_t s_maze;   /* static: drumul rămâne între ture */
+
+static void maze_print_decision(const lf_maze_t *m)
+{
+    lf_text_t *o = &s_txt;
+
+    lf_text_clear(o);
+    if ((m->availL == 0U) && (m->availS == 0U) && (m->availR == 0U))
+    {
+        lf_text_str(o, "MAZE fundatura -> B");
+    }
+    else
+    {
+        lf_text_str(o, "MAZE intersectie: stanga=");
+        lf_text_int(o, m->availL, 0U);
+        lf_text_str(o, " inainte=");
+        lf_text_int(o, m->availS, 0U);
+        lf_text_str(o, " dreapta=");
+        lf_text_int(o, m->availR, 0U);
+        lf_text_str(o, " -> ");
+        lf_text_char(o, m->move);
+    }
+    lf_text_str(o, "   drum: ");
+    lf_text_str(o, m->path);
+    if (m->crossMs > 0U)
+    {
+        lf_text_str(o, "   [trecere linie ");
+        lf_text_int(o, (int32_t)m->crossMs, 0U);
+        lf_text_str(o, " ms, totul negru ");
+        lf_text_int(o, (int32_t)m->allMs, 0U);
+        lf_text_str(o, " ms, avans ");
+        lf_text_int(o, (int32_t)m->inchMs, 0U);
+        lf_text_str(o, " ms, linie medie ");
+        lf_text_int(o, (int32_t)m->lineMs, 0U);
+        lf_text_str(o, " ms]");
+    }
+    lf_text_str(o, "\r\n");
+    lf_text_send(o);
+}
+
+/* O tură de maze: explorare (prima) sau rezolvare (după o explorare reușită). */
+static void maze_run(void)
+{
+    const int32_t eff     = s_cal.steer * STEER_SIGN;
+    const bool    solving = s_mazeSolved;
+    lf_filter_t   filt    = {0U, 0U};
+    uint32_t      nextTick = millis();
+#if BLACKBOX
+    uint32_t      bbLast   = nextTick;
+    bb_reset(nextTick);
+#endif
+
+    /* partea A a senzorilor (bit0, S10) e stânga fizică dacă virajul nu e inversat */
+    lf_maze_start(&s_maze, lf_order(s_cal.valid), (int8_t)((eff > 0) ? 1 : 0), solving ? 1U : 0U, nextTick);
+
+    lf_text_t *o = &s_txt;
+    lf_text_clear(o);
+    lf_text_str(o, solving ? "MAZE tura 2: drumul optim " : "MAZE tura 1: explorare (mana ");
+    lf_text_str(o, solving ? s_maze.path : (MAZE_HAND ? "dreapta)" : "stanga)"));
+    lf_text_str(o, "\r\n");
+    lf_text_send(o);
+
+    while (1)
+    {
+        uint32_t now = tick_wait(&nextTick);
+
+#if START_WITH_BUTTON
+        if (button_event() == BTN_PRESS)   /* SW2 = stop */
+        {
+            serial_print("MAZE oprit cu SW2\r\n");
+            break;
+        }
+#endif
+
+        uint8_t    line = lf_filter(&filt, lf_cal_line(&s_cal, read_sensors()));
+        mz_event_t ev;
+        lf_out_t   out  = lf_maze_step(&s_maze, line, now, &ev);
+
+        if (eff < 0)   /* virare inversată, ca în cursă */
+        {
+            int16_t tmp = out.left;
+            out.left    = out.right;
+            out.right   = tmp;
+        }
+        motors_set(out.left, out.right);
+        led_set(s_maze.phase != MZ_FOLLOW);   /* LED aprins = intersecție / rotire */
+
+#if BLACKBOX
+        if ((now - bbLast) >= BB_PERIOD_MS)
+        {
+            bbLast = now;
+            bb_add(now, line, &s_maze.st, out, (uint32_t)s_maze.phase + 1U);
+        }
+#endif
+
+        if (ev == MZ_EV_DECISION)
+        {
+            maze_print_decision(&s_maze);
+        }
+        else if (ev == MZ_EV_FINISH)
+        {
+            HbridgeBrake(&g_hbridge);
+            lf_text_clear(o);
+            lf_text_str(o, "MAZE FINAL (totul negru ");
+            lf_text_int(o, (int32_t)s_maze.allMs, 0U);
+            lf_text_str(o, " ms, linie medie ");
+            lf_text_int(o, (int32_t)s_maze.lineMs, 0U);
+            lf_text_str(o, " ms). Drum optim: ");
+            lf_text_str(o, s_maze.path);
+            lf_text_str(o, solving ? "\r\n" : "\r\nPune robotul la start: SW2 = tura 2 pe drumul optim (SW2 lung = explorare noua)\r\n");
+            lf_text_send(o);
+            if (!solving)
+            {
+                s_mazeSolved = (s_maze.len > 0U);
+            }
+            led_set(true);
+            wait_ms(FINISH_BRAKE_MS);
+            break;
+        }
+        else if (ev == MZ_EV_ERROR)
+        {
+            serial_print("MAZE eroare: rotirea nu a gasit linia. Oprit.\r\n");
+            break;
+        }
+    }
+
+    HbridgeBrake(&g_hbridge);
+    motors_invalidate();
+#if START_WITH_BUTTON
+    button_wait_release();
+#endif
+    wait_ms(300U);
+}
+#endif /* MAZE_MODE */
+
 /* ---------- Cursa ---------- */
 
 static void race_run(void)
 {
     lf_uart_init(SERIAL_BAUD);
     serial_print("\r\nHackatonRobotica - line follower\r\n");
+#if CALIB_SAVED
+    serial_print(MAZE_MODE ? "Calibrare fixa (linie neagra pe alb). MAZE: pune robotul la start pe linie si apasa SW2.\r\n"
+                           : "Calibrare fixa (linie neagra pe alb). Pune robotul pe linie si apasa SW2 = start.\r\n");
+#else
     serial_print(CALIB_MODE ? "Pune robotul cu senzorii pe linie (pe un tronson drept) si apasa SW2: calibrare.\r\n"
                             : "Pune robotul cu senzorii pe NEGRU si apasa SW2: calibrare.\r\n");
+#endif
 
     while (1)
     {
         wait_for_start();
+
+#if MAZE_MODE
+        maze_run();   /* maze în loc de cursă */
+        continue;
+#endif
 
         lf_state_t  state;
         lf_filter_t filt = {0U, 0U};
@@ -1755,7 +1942,7 @@ static void race_run(void)
             if ((now - bbLast) >= BB_PERIOD_MS)
             {
                 bbLast = now;
-                bb_add(now, line, &state, out);
+                bb_add(now, line, &state, out, 0U);
             }
 #endif
 

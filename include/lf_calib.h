@@ -169,8 +169,25 @@ static inline lf_out_t lf_cal_step(lf_cal_t *c, uint8_t raw, uint32_t nowMs)
                 level = (uint8_t)(level | (1U << i));
             }
         }
-        /* majoritatea senzorilor văd fundalul */
-        c->prelimInvert = (total * 2U > c->stillSamples * 8U) ? 0xFFU : 0x00U;
+        /* polaritatea: din Config.h dacă e cunoscută; altfel majoritatea senzorilor BUNI
+         * (fără cei din DEAD_SENSORS, care pot sta blocați) văd fundalul */
+#if SENSOR_POLARITY == 1
+        c->prelimInvert = 0x00U;
+        (void)total;
+#elif SENSOR_POLARITY == 2
+        c->prelimInvert = 0xFFU;
+        (void)total;
+#else
+        total = 0U;
+        for (uint32_t i = 0U; i < 8U; i++)
+        {
+            if ((((uint32_t)LF_ENABLED_RAW >> i) & 1U) != 0U)
+            {
+                total += c->stillOnes[i];
+            }
+        }
+        c->prelimInvert = (total * 2U > c->stillSamples * lf_popcount8(LF_ENABLED_RAW)) ? 0xFFU : 0x00U;
+#endif
 
         /* linia trebuie să fie sub senzori, altfel nu se rotește */
         uint8_t line = lf_order((uint8_t)((uint8_t)(level ^ c->prelimInvert) & LF_ENABLED_RAW));
@@ -341,6 +358,11 @@ static inline lf_cal_result_t lf_cal_result(const lf_cal_t *c)
         r.fallback = 0U;
         r.invert   = bg;
         r.valid    = (uint8_t)(valid & (uint8_t)~DEAD_SENSORS);
+        if (c->swept == 0U)
+        {
+            /* linia n-a trecut pe sub toți senzorii: cei nevăzuți nu sunt neapărat defecți */
+            r.valid = (uint8_t)~DEAD_SENSORS;
+        }
     }
 
 #if SENSOR_POLARITY == 1
@@ -350,6 +372,11 @@ static inline lf_cal_result_t lf_cal_result(const lf_cal_t *c)
 #endif
 #if !CALIB_AUTO_STEER
     r.steer = 1;
+#else
+    if (r.steerOk == 0U)
+    {
+        r.steer = STEER_INVERT ? (int8_t)-1 : (int8_t)1;   /* rotirea n-a putut afla: ca în Config.h */
+    }
 #endif
 
     return r;

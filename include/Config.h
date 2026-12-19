@@ -65,7 +65,7 @@
  *   apoi pune robotul pe traseu și SW2 = start.
  *   Un senzor e folosit doar dacă dă niveluri diferite pe negru și pe alb.
  * CALIB_MODE 1 = automată: robotul se rotește singur pe linie (vezi mai jos). */
-#define CALIB_MODE              0
+#define CALIB_MODE              0       /* 0 = manuală: robotul ținut pe NEGRU, apoi pe ALB */
 #define LINE_IS_BLACK           1       /* 1 = linie neagră pe fundal alb, 0 = linie albă pe negru */
 #define CALIB_SAMPLE_MS         1500U   /* cât citește pe negru / pe alb */
 #define CALIB_STABLE_PCT        90U     /* senzorul trebuie să stea pe același nivel în atâtea % din citiri */
@@ -80,9 +80,9 @@
  *   "#define CALIB_SAVED_INVERT ..." și "#define CALIB_SAVED_VALID ...": copiază-le aici,
  *   pune CALIB_SAVED 1, Build și încarcă programul. Recalibrează dacă se schimbă
  *   pista, lumina, înălțimea senzorilor sau potențiometrele RV1/RV2. */
-#define CALIB_SAVED             0
-#define CALIB_SAVED_INVERT      0x00U   /* biți pe 1 = senzorul dă 0 pe linie (bit0 = S10) */
-#define CALIB_SAVED_VALID       0xFFU   /* biți pe 1 = senzor folosit (bit0 = S10) */
+#define CALIB_SAVED             0       /* 0 = calibrare la pornire (SW2 pe negru, SW2 pe alb) */
+#define CALIB_SAVED_INVERT      0x00U   /* negru = 1 la toți senzorii -> nimic inversat */
+#define CALIB_SAVED_VALID       0xF3U   /* toți, fără D3 + D4 (S12 + S13) */
 
 /* ---------- Calibrare automată (CALIB_MODE 1) ----------
  * Robotul se pune cu senzorii PE LINIE, pe un tronson drept. Se rotește pe loc
@@ -90,19 +90,20 @@
  * Învață pentru fiecare senzor ce înseamnă linie/fundal, exclude senzorii care nu
  * văd linia și, dacă virajul e invers (CALIB_AUTO_STEER 1), îl corectează singur. */
 #define CALIB_DELAY_MS          500U    /* după apăsare, până începe să citească (ia mâna de pe robot) */
-#define CALIB_SPEED             30      /* viteza de rotire la calibrare */
+#define CALIB_SPEED             40      /* viteza de rotire la calibrare (era 30: prea încet cu echilibrarea 86/65) */
 #define CALIB_STILL_MS          300U    /* cât stă pe loc la început */
-#define CALIB_TURN_MS           1000U   /* timp maxim pentru o rotire (apoi se oprește singur) */
+#define CALIB_TURN_MS           2500U   /* timp maxim pentru o rotire (era 1000: expira înainte să ajungă linia pe margine) */
 #define CALIB_EDGE_ERR          300     /* |poziție| >= asta = linia e sub senzorul de margine */
 #define CALIB_CENTER_ERR        100     /* |poziție| sub asta = robotul e pe centru */
 #define CALIB_LOST_MS           30U     /* linie pierdută atât după |poziție| >= CALIB_EDGE_ERR/2 = a ieșit pe margine */
 #define CALIB_MAX_JUMP          200     /* salt de poziție mai mare într-o citire = zgomot, ignorat */
 #define CALIB_MIN_SAMPLES       5U      /* un senzor e bun dacă a văzut linia măcar atâtea citiri */
 #define CALIB_AUTO_STEER        1       /* 1 = corectează automat virajul invers */
+#define CALIB_AUTO_START        1       /* 1 = după o calibrare automată reușită pornește direct (o apăsare pe SW2) */
 
 /* ---------- Timp ---------- */
 #define CONTROL_PERIOD_MS       2U      /* bucla de control: 2 ms = 500 Hz */
-#define D_WINDOW_MS             10U     /* derivata se calculează pe ultimele 10 ms */
+#define D_WINDOW_MS             20U     /* derivata se calculează pe ultimele 20 ms (era 10) */
 
 /* ---------- Senzori ----------
  * SENSOR_POLARITY:
@@ -112,7 +113,7 @@
  * SENSORS_REVERSED: pune 1 dacă S10 este în DREAPTA robotului.
  * SENSOR_PULLUP: 1 = activează pull-up intern pe pinii senzorilor
  *                (ieșirile LM339 sunt open-collector; nu strică dacă shield-ul are deja pull-up). */
-#define SENSOR_POLARITY         0
+#define SENSOR_POLARITY         0       /* 0 = din calibrare (negru/alb), pentru fiecare senzor */
 #define SENSORS_REVERSED        0
 #define SENSOR_PULLUP           1
 /* Senzori defecți (bit0 = S10 … bit7 = S17): excluși mereu, oricare ar fi calibrarea.
@@ -120,10 +121,51 @@
  * Dacă un senzor se strică din nou, pune bitul lui aici (ex. 0x18 = S13 + S14).
  * Golul senzorilor excluși (DEAD_GAP_*) se folosește doar dacă există senzori excluși
  * (aici sau la calibrare); cu toți senzorii buni nu are niciun efect. */
-#define DEAD_SENSORS            0x00U
+#define DEAD_SENSORS            0x0CU   /* D3 + D4 (S12 + S13): LED-urile lor IR nu se aprind */
 #define DEAD_GAP_ERR            150
 #define DEAD_GAP_MS             1500U
+#define CENTER_SHIFT            100     /* senzor mort la mijloc (S13 sau S14): linia ținută sub perechea bună vecină */
 #define CROSS_MIN_SENSORS       5U      /* >= atâția senzori activi = intersecție -> mergi drept */
+
+/* ---------- Maze (labirint din linii) ----------
+ * MAZE_MODE 1: în loc de cursă, robotul rezolvă un maze din linii negre:
+ *   SW2 (calibrat)  -> tura 1: explorează cu regula mâinii (MAZE_HAND) până la pata neagră;
+ *                      la final afișează pe serial drumul simplificat
+ *   SW2 din nou     -> tura 2: de la start, direct pe drumul cel mai scurt
+ *   SW2 lung        -> recalibrează și uită drumul (explorare nouă)
+ * Reglaj:
+ *   la intersecții se rotește prea devreme / prea târziu -> MAZE_AXLE_MM (avansul se
+ *     calculează singur din viteză: trecerea peste linie x MAZE_AXLE_MM / MAZE_LINE_MM)
+ *   rotirea se oprește înainte de linie / trece de ea   -> MAZE_TURN_SPEED, MAZE_ALIGN_ERR
+ *   nu se oprește pe banda de final -> scade MAZE_FINISH_PCT (ex. 160)
+ *   se oprește la o intersecție (crede că e final) -> crește MAZE_FINISH_PCT (ex. 250)
+ *   vede intersecții false în curbe -> MAZE_EDGE_SAMPLES mai mare */
+#define MAZE_MODE               1
+#define MAZE_HAND               0       /* 0 = mâna stângă, 1 = mâna dreaptă */
+#define MAZE_SPEED              30      /* viteza în maze (mai mică decât în cursă) */
+#define MAZE_TURN_SPEED         38      /* viteza de rotire pe loc la intersecții */
+#define MAZE_STOP_MS            250U    /* oprire scurtă înainte de rotire (altfel inerția o face curbă) */
+#define MAZE_TURN_SLOW          28      /* viteza după ce linia nouă apare (mai mică = se poate bloca roata dreaptă, 65 %) */
+#define MAZE_GAP_MS             150U    /* linia poate sta sub D3/D4 cel mult atât; apoi e fundătură (în cursă: DEAD_GAP_MS) */
+#define MAZE_AXLE_MM            100U    /* MĂSOARĂ: distanța de la senzori până la axul roților (mm) */
+#define MAZE_LINE_MM            22U     /* lățimea liniei (19 mm) + ~3 mm cât "vede" un senzor */
+#define MAZE_LINE_MS_INIT       100U    /* estimare inițială: cât durează trecerea peste o linie (ms);
+                                           se corectează singură la fiecare intersecție */
+#define MAZE_FINISH_PCT         160U    /* final = totul negru cel puțin 160 % din trecerea peste o linie
+                                           (banda groasă); o intersecție în cruce dă ~100 % */
+#define MAZE_INCH_MS            250U    /* avans folosit doar dacă trecerea nu se poate măsura */
+#define MAZE_INCH_MIN_MS        80U     /* limitele avansului calculat */
+#define MAZE_INCH_MAX_MS        1500U
+#define MAZE_EDGE_SAMPLES       3U      /* câte citiri la rând (x 2 ms) trebuie să vadă ramificația */
+#define MAZE_BRANCH_SENSORS     3U      /* ramificație = cel puțin atâția senzori aprinși (linia normală are 1-2) */
+#define MAZE_CENTERED           0       /* 1 = în maze linia ținută pe centru (ignoră CENTER_SHIFT) */
+#define MAZE_LOST_MS            60U     /* linia lipsește atât = fundătură -> întoarcere */
+#define MAZE_TURN_MIN_MS        150U    /* la rotire: cel puțin atât până caută linia nouă */
+#define MAZE_TURN_MAX_MS        5000U   /* rotire mai lungă = eroare, se oprește */
+#define MAZE_ALIGN_ERR          120     /* rotirea se oprește când linia e la atât de centru */
+#define MAZE_IGNORE_MS          150U    /* după o mișcare: nu caută intersecții atât timp (era 250) */
+#define MAZE_PATH_MAX           100U    /* câte mișcări ține minte */
+#define FINISH_BRAKE_MS         500U    /* cât frânează pe pata de final */
 
 /* ---------- Linia de finish ----------
  * FINISH_STOP 1: robotul se oprește singur când trece peste o linie neagră groasă,
@@ -152,11 +194,22 @@
 #define CURVE_SLOWDOWN          30      /* cât scade viteza de bază la eroare maximă (era 20) */
 #define MOTOR_DEADBAND          15      /* sub această valoare motoarele nu pornesc (compensare) */
 
-/* ---------- Regulator PD ----------
+/* ---------- Regulator PID neted ----------
  * eroare: -350 (linia complet în stânga) .. +350 (complet în dreapta)
- * corecție = (KP * eroare + KD * (eroare - eroarea de acum D_WINDOW_MS)) / 100 */
-#define KP                      25      /* era 20 */
-#define KD                      90
+ * eroarea e întâi filtrată (ERR_FILTER_MS), apoi:
+ *   corecție = (KP * e + KD * (e - e de acum D_WINDOW_MS)) / 100 + KI * integrală / 100000
+ * iar corecția se poate schimba cu cel mult CORR_SLEW_PER_S pe secundă.
+ * Reglaj:
+ *   încă smucește stânga-dreapta  -> crește ERR_FILTER_MS (20-30) sau scade CORR_SLEW_PER_S
+ *   iese din curbe / reacționează târziu -> crește KP sau CORR_SLEW_PER_S, scade ERR_FILTER_MS
+ *   oscilează (zig-zag lent)       -> crește KD sau scade KP
+ *   în curbe lungi stă lângă linie -> crește KI (I_LIMIT limitează efectul) */
+#define KP                      18      /* era 25: oscila amplu stânga-dreapta */
+#define KD                      70      /* amortizare: frânează oscilația */
+#define KI                      0       /* 0 = fără termen I (I întârzie și mărește oscilația) */
+#define I_LIMIT                 20      /* cât poate adăuga I la corecție, maxim */
+#define ERR_FILTER_MS           20U     /* filtrul pe eroare (0 = fără filtru); mai mare = mai lin, dar mai târziu */
+#define CORR_SLEW_PER_S         3500    /* corecția se schimbă cu cel mult atât pe secundă (0 = fără limită) */
 
 /* ---------- Pierdere linie ---------- */
 #define LOST_STRAIGHT_MS        150U    /* linia pierdută din centru: continuă drept atât (gol în linie) */
@@ -173,7 +226,10 @@
  * Pune 1 dacă robotul virează în partea opusă liniei și iese de pe traseu.
  * Nu schimbă motoarele, echilibrarea (MOTOR_*_GAIN) sau testele. */
 #define STEER_INVERT            1
-#define STEER_SIGN              (STEER_INVERT ? -1 : 1)
+/* Cu calibrarea automată (CALIB_MODE 1, CALIB_AUTO_STEER 1) sensul virajului se află din
+ * rotire, deci STEER_INVERT se folosește doar dacă rotirea nu l-a putut determina. */
+#define STEER_AUTO              ((CALIB_MODE == 1) && CALIB_AUTO_STEER && !CALIB_SAVED)
+#define STEER_SIGN              ((STEER_INVERT && !STEER_AUTO) ? -1 : 1)
 #define MOTOR_LEFT_INVERT       0
 #define MOTOR_RIGHT_INVERT      1
 
